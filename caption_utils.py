@@ -18,30 +18,33 @@ import torch.nn.functional as F
 
 
 def _loads_caption(text: str):
-    """Parse the caption JSON and normalise loosely typed fields."""
+    """Parse caption JSON and normalize loosely typed LLM fields."""
     data = _parse_caption_json(text)
     return None if data is None else _normalize_caption(data)
 
 
 def _normalize_caption(data: dict) -> dict:
-    """Coerce fields that LLM captioners often return in the wrong shape."""
+    """Coerce common caption-field shape errors without crashing either UI."""
     out = dict(data)
     for key, text_key in (("summary", "caption"),
                           ("style_description", "aesthetics"),
                           ("compositional_deconstruction", "background")):
         if key in out and not isinstance(out[key], dict):
-            v = out[key]
-            out[key] = {text_key: v} if isinstance(v, str) else {}
-    cd = out.get("compositional_deconstruction")
-    if cd and "elements" in cd and not isinstance(cd["elements"], list):
-        out["compositional_deconstruction"] = dict(cd, elements=[])
+            value = out[key]
+            out[key] = {text_key: value} if isinstance(value, str) else {}
+    composition = out.get("compositional_deconstruction")
+    if composition and "elements" in composition \
+            and not isinstance(composition["elements"], list):
+        out["compositional_deconstruction"] = dict(composition, elements=[])
     for key in ("width", "height"):
         if key in out:
-            m = re.match(r"\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$", str(out[key]), re.I)
-            if m and float(m.group(1)) >= 1:
-                out[key] = int(float(m.group(1)))
+            match = re.match(r"\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$",
+                             str(out[key]), re.I)
+            if match and float(match.group(1)) >= 1:
+                out[key] = int(float(match.group(1)))
             else:
-                out.pop(key)  # unusable: fall back to the node's own size
+                # Unusable dimensions fall back to the node's own canvas size.
+                out.pop(key)
     return out
 
 
@@ -150,8 +153,12 @@ def _grow_feather(m, grow_px, feather_px):
         m = F.max_pool2d(m, kernel_size=k, stride=1, padding=k // 2)
     if feather_px > 0:
         k, r = _gaussian_kernel1d(float(feather_px) / 2.0, m.device)
-        m = F.conv2d(m, k.view(1, 1, 1, -1), padding=(0, r))
-        m = F.conv2d(m, k.view(1, 1, -1, 1), padding=(r, 0))
+        # replicate the border: zero padding faded regions that touch an edge
+        # below the 0.5 attention cutoff
+        m = F.conv2d(F.pad(m, (r, r, 0, 0), mode="replicate"),
+                     k.view(1, 1, 1, -1))
+        m = F.conv2d(F.pad(m, (0, 0, r, r), mode="replicate"),
+                     k.view(1, 1, -1, 1))
     return m[0, 0].clamp(0, 1)
 
 
@@ -242,9 +249,14 @@ def clear_lora_cache():
     _LORA_SD_CACHE.clear()
 
 
+def _tag_strength(raw):
+    value = _finite(raw)      # "-" or "1.2.3" must not crash the node
+    return 1.0 if value is None else value
+
+
 def _extract_lora_tags(text: str):
     """Return (clean_text, [(name, strength), ...])."""
-    found = [(m.group(1).strip(), float(m.group(2)) if m.group(2) else 1.0)
+    found = [(m.group(1).strip(), _tag_strength(m.group(2)))
              for m in _LORA_TAG_RE.finditer(text or "")]
     clean = _LORA_TAG_RE.sub("", text or "")
     clean = re.sub(r"\s{2,}", " ", clean).strip(" ,")
@@ -392,7 +404,9 @@ def _resolve_lora_name(name: str):
             return c
         stem = cl.rsplit("/", 1)[-1].rsplit(".", 1)[0]
         stems.setdefault(stem, []).append(c)
-    base = norm.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    # strip model extensions only, so "style_v1.5" keeps its version number
+    base = re.sub(r"\.(safetensors|sft|ckpt|pt|pth|bin)$", "",
+                  norm.rsplit("/", 1)[-1])
     if base in stems and len(stems[base]) == 1:
         return stems[base][0]
     subs = [c for c in candidates if base in c.replace("\\", "/").lower()]

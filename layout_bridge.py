@@ -113,6 +113,8 @@ class NouganMossRegionsFromLayout:
             except ImportError:
                 from moss_builder import _moss_to_ideogram
             cap = _moss_to_ideogram(cap, width, height)
+            # the converter always emits 0-1000 yxyx, whatever the widgets say
+            coord_mode, bbox_order = "normalized", "yx"
         if cap is None:
             # not JSON -> treat the whole string as a plain base prompt
             clean, base_tags = _extract_lora_tags(caption_json)
@@ -165,7 +167,8 @@ class NouganMossRegionsFromLayout:
                 prompt = prompt + ", " + region_append.strip()
             mask = _rect_mask(frac, width, height, grow_px, feather_px)
             cond = _encode(clip, prompt)
-            regions.append({"cond": cond[0][0], "mask": mask, "loras": loras})
+            regions.append({"cond": cond[0][0], "cond_extra": dict(cond[0][1]),
+                            "mask": mask, "loras": loras})
             masks.append(mask)
             tag_note = " ".join(f"[{e['label']}@{e['strength']}]"
                                 for e in loras)

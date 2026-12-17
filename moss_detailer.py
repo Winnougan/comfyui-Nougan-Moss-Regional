@@ -1,5 +1,8 @@
 """NouganMoss Regional Detailer — subject-aware per-region refinement pass.
 
+Supports native MOSS-Image and Ideogram 4.6. MOSS uses the exposed CFG and
+scheduler settings. Ideogram automatically uses its native CFG-free schedule.
+
 Run AFTER the first sampler + VAE decode. Two operating modes:
 
 DETECTION MODE (recommended — connect `detection_masks` or `segs`):
@@ -31,16 +34,58 @@ import logging
 import torch
 import torch.nn.functional as F
 
+import comfy.sample
 import comfy.samplers
 import comfy.sd
 import nodes
 
 try:
     from .caption_utils import _grow_feather
-    from .moss_regional import _adapt_lora_sd_for_model
+    from .moss_regional import (_adapt_lora_sd_for_model,
+                                _require_supported_model)
 except ImportError:  # direct script execution / tests
     from caption_utils import _grow_feather
-    from moss_regional import _adapt_lora_sd_for_model
+    from moss_regional import (_adapt_lora_sd_for_model,
+                               _require_supported_model)
+
+
+def _sample_detail_crop(model, seed, steps, cfg, sampler_name, scheduler,
+                        positive, negative, latent, denoise, backend):
+    """Sample a crop, selecting native Ideogram 4.6 settings automatically."""
+    if backend != "ideogram46":
+        return nodes.common_ksampler(
+            model, seed, steps, cfg, sampler_name, scheduler, positive,
+            negative, latent, denoise=denoise)[0]
+
+    # Ideogram 4.6 is CFG-free and uses its own logit-normal schedule. Keep the
+    # existing step count and sampler choice; CFG, scheduler, and negative
+    # conditioning are intentionally irrelevant for this backend.
+    from comfy_extras.nodes_ideogram4 import ideogram4_sigmas
+
+    latent_image = comfy.sample.fix_empty_latent_channels(
+        model, latent["samples"], latent.get("downscale_ratio_spacial"),
+        latent.get("downscale_ratio_temporal"))
+    noise = comfy.sample.prepare_noise(
+        latent_image, seed, latent.get("batch_index"))
+    schedule_steps = steps if denoise > 0.9999 else int(steps / denoise)
+    sigmas = ideogram4_sigmas(
+        schedule_steps, int(latent_image.shape[-1]) * 16,
+        int(latent_image.shape[-2]) * 16, mu=1.25, std=2.25, alpha=0.25)
+    if denoise <= 0.9999:
+        # Match KSampler's img2img convention: generate the longer schedule,
+        # then run only its final `steps` transitions at the requested denoise.
+        sigmas = sigmas[-(steps + 1):]
+    sampler = comfy.samplers.sampler_object(sampler_name)
+    callback = nodes.latent_preview.prepare_callback(model, len(sigmas) - 1)
+    samples = comfy.sample.sample_custom(
+        model, noise, 1.0, sampler, sigmas, positive, [], latent_image,
+        noise_mask=latent.get("noise_mask"), callback=callback,
+        disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=seed)
+    out = latent.copy()
+    out.pop("downscale_ratio_spacial", None)
+    out.pop("downscale_ratio_temporal", None)
+    out["samples"] = samples
+    return out
 
 
 def _mask_bbox(mask, thresh=0.5):
@@ -52,7 +97,7 @@ def _mask_bbox(mask, thresh=0.5):
 
 
 def _round16(v, lo=64):
-    """MOSS-Image works on 16 px pixel patches; keep sampled crops aligned."""
+    """Both supported models use 16 px target patches; keep crops aligned."""
     return max(lo, int(round(float(v) / 16.0)) * 16)
 
 
@@ -280,9 +325,14 @@ class NouganMossRegionalDetailer:
                                  "max": 0xffffffffffffffff}),
                 "steps": ("INT", {"default": 8, "min": 1, "max": 100}),
                 "cfg": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 30.0,
-                                  "step": 0.1}),
+                                  "step": 0.1,
+                                  "tooltip": "MOSS CFG. Ideogram 4.6 is always "
+                                             "sampled CFG-free, so this value "
+                                             "is ignored for that model."}),
                 "sampler_name": (comfy.samplers.KSampler.SAMPLERS,),
-                "scheduler": (comfy.samplers.KSampler.SCHEDULERS,),
+                "scheduler": (comfy.samplers.KSampler.SCHEDULERS, {
+                    "tooltip": "MOSS scheduler. Ideogram 4.6 automatically "
+                               "uses its native resolution-aware schedule."}),
                 "denoise": ("FLOAT", {"default": 0.18, "min": 0.0, "max": 1.0,
                     "step": 0.01,
                     "tooltip": "How much to redraw per subject. Lower "
@@ -362,6 +412,7 @@ class NouganMossRegionalDetailer:
         if not regions or denoise <= 0.0:
             return (image, union)
         out = image.clone()
+        backend = _require_supported_model(model)
 
         base_dict = {}
         try:
@@ -369,6 +420,9 @@ class NouganMossRegionalDetailer:
                 base_dict = dict(base_conditioning[0][1])
         except (TypeError, IndexError):
             pass
+        # these are sized to the base prompt's tokens, not to a region's
+        base_dict.pop("attention_mask", None)
+        base_dict.pop("context_attention_bias", None)
 
         # ---- detections (subject silhouettes), if provided ----
         dets = []
@@ -456,8 +510,8 @@ class NouganMossRegionalDetailer:
 
                 # Anchor the context during sampling, not just at the final
                 # pixel composite. Without a latent noise mask the entire
-                # padded crop is re-noised, so MOSS can reinterpret pose and
-                # surroundings even though those pixels are discarded later.
+                # padded crop is re-noised, so the model can reinterpret pose
+                # and surroundings even though those pixels are discarded.
                 sample_mm = resolved_mask[y0:y1, x0:x1]
                 grow = mask_grow_px if detection_mode else 0
                 if grow > 0 or feather_px > 0:
@@ -468,7 +522,7 @@ class NouganMossRegionalDetailer:
                 latent = {"samples": vae.encode(crop_up),
                           "noise_mask": noise_mask}
 
-                # Inherit MOSS's existing model sampling/shift unchanged.
+                # Inherit the model's existing sampling/shift unchanged.
                 m_model = model
                 # Region LoRAs apply plainly to this single-subject crop.
                 for e in reg.get("loras") or []:
@@ -482,10 +536,16 @@ class NouganMossRegionalDetailer:
                             "[NouganMossDetailer] lora '%s' failed to apply: %s",
                             e.get("label", "?"), err)
 
-                pos = [[cond, dict(base_dict)]]
+                # Base extras can carry global references; region extras must
+                # win for token-length-specific values such as attention_mask.
+                cond_extra = dict(base_dict)
+                cond_extra.update(reg.get("cond_extra") or {})
+                pos = [[cond, cond_extra]]
                 neg = negative
-                if neg is None:
-                    nd = dict(base_dict)
+                if backend == "ideogram46":
+                    neg = []  # native CFG-free path never evaluates a negative
+                elif neg is None:
+                    nd = dict(cond_extra)
                     if isinstance(nd.get("pooled_output"), torch.Tensor):
                         nd["pooled_output"] = torch.zeros_like(
                             nd["pooled_output"])
@@ -493,9 +553,9 @@ class NouganMossRegionalDetailer:
 
                 import time as _time
                 _t0 = _time.time()
-                samples = nodes.common_ksampler(
-                    m_model, seed + ridx, steps, cfg, sampler_name,
-                    scheduler, pos, neg, latent, denoise=denoise)[0]
+                samples = _sample_detail_crop(
+                    m_model, (seed + ridx) % (1 << 64), steps, cfg, sampler_name,
+                    scheduler, pos, neg, latent, denoise, backend)
                 det = vae.decode(samples["samples"])
                 # video VAEs (e.g. Wan) decode to (B, T, H, W, C); flatten
                 # the frame dim like core VAEDecode does and keep frame 0

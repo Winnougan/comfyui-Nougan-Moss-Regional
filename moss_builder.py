@@ -57,9 +57,9 @@ def _moss_to_ideogram(cap, width, height):
                 else:
                     y0, x0, y1, x1 = vals
                 if space == "abs_centralized":
-                    x0 += width / 2; x1 += width / 2
-                    y0 += height / 2; y1 += height / 2
-                    sx, sy = width, height
+                    x0 += w / 2; x1 += w / 2
+                    y0 += h / 2; y1 += h / 2
+                    sx, sy = w, h
                 else:
                     sx, sy = w, h
                 el["bbox"] = [1000 * y0 / sy, 1000 * x0 / sx,
@@ -130,6 +130,19 @@ def _region_prompt_text(rtype, text, desc):
         quoted = f'the text "{text}"'
         return f"{quoted}, {desc}" if desc else quoted
     return desc
+
+
+def _clip_uses_ideogram(clip):
+    """Detect native Ideogram 4.x encoding without another user selector."""
+    for obj in (clip, getattr(clip, "cond_stage_model", None),
+                getattr(clip, "tokenizer", None)):
+        if obj is None:
+            continue
+        cls = type(obj)
+        identity = f"{cls.__module__}.{cls.__name__}".lower()
+        if "ideogram4" in identity:
+            return True
+    return False
 
 
 def _region_mask(r, width, height, grow_px, feather_px):
@@ -304,9 +317,10 @@ class NouganMossRegionalBuilder:
                     {"default": "full JSON",
                      "tooltip": "Put the region layout INTO the base prompt so "
                                 "the model composes subjects where your boxes "
-                                "are. 'full JSON' emits MOSS-Image's native "
-                                "centered absolute yxyx layout; 'position hints' "
-                                "uses natural-language placements instead."}),
+                                "are. 'full JSON' automatically emits native "
+                                "MOSS or Ideogram layout JSON from the connected "
+                                "CLIP; 'position hints' uses natural-language "
+                                "placements instead."}),
             },
             "optional": {
                 "import_json": ("STRING", {"forceInput": True}),
@@ -399,7 +413,8 @@ class NouganMossRegionalBuilder:
             if region_append.strip():
                 prompt += ", " + region_append.strip()
             cond = _encode(clip, prompt)
-            regions.append({"cond": cond[0][0], "mask": mask, "loras": loras})
+            regions.append({"cond": cond[0][0], "cond_extra": dict(cond[0][1]),
+                            "mask": mask, "loras": loras})
             placed.append((r, rtype, text,
                            desc.strip() or _region_prompt_text(rtype, text, "")))
             masks.append(mask)
@@ -412,35 +427,68 @@ class NouganMossRegionalBuilder:
         if layout_in_base == "full JSON" and placed:
             import math
 
-            items = []
-            for r, rtype, text, clean in placed:
-                x0, y0, x1, y1 = _region_bbox_frac(r)
-                item = {"label": "text" if rtype == "text" else "object",
-                        "caption": _strip_trigger_lead(clean) or "a subject"}
-                if rtype == "text" and text:
-                    item["text"] = text
-                # Match ComfyUI's native MOSSImageLayoutPrompt exactly:
-                # enclosing pixel edges, then origin shifted to canvas centre.
-                item["bbox"] = [
-                    math.floor(round(y0 * height, 9)) - height // 2,
-                    math.floor(round(x0 * width, 9)) - width // 2,
-                    math.ceil(round(y1 * height, 9)) - height // 2,
-                    math.ceil(round(x1 * width, 9)) - width // 2,
-                ]
-                items.append(item)
-            summary_parts = [base_prompt.strip(), background.strip()]
-            summary_parts.extend(base_extra)
-            style = ", ".join(s.strip() for s in (aesthetics, lighting, medium)
-                              if s.strip())
-            if style:
-                summary_parts.append(style)
-            cap_out = {
-                "summary": {"caption": ". ".join(
-                    s.rstrip(".") for s in summary_parts if s) or "an image"},
-                "items": items,
-                "bbox_coord_space": "abs_centralized",
-                "bbox_format": "yxyx",
-            }
+            if _clip_uses_ideogram(clip):
+                # Native Ideogram 4.6 uses normalized top-left-origin yxyx
+                # boxes and the high_level/compositional_deconstruction schema.
+                elements = []
+                for r, rtype, text, clean in placed:
+                    x0, y0, x1, y1 = _region_bbox_frac(r)
+                    item = {
+                        "type": "text" if rtype == "text" else "obj",
+                        "bbox": [
+                            max(0, min(1000, round(y0 * 1000))),
+                            max(0, min(1000, round(x0 * 1000))),
+                            max(0, min(1000, round(y1 * 1000))),
+                            max(0, min(1000, round(x1 * 1000))),
+                        ],
+                    }
+                    if rtype == "text" and text:
+                        item["text"] = text
+                    item["desc"] = _strip_trigger_lead(clean) or "a subject"
+                    elements.append(item)
+                for desc in base_extra:
+                    elements.append({"type": "obj", "desc": desc})
+                style = {key: value.strip() for key, value in (
+                    ("aesthetics", aesthetics), ("lighting", lighting),
+                    ("medium", medium)) if value.strip()}
+                cap_out = {
+                    "high_level_description": base_prompt.strip() or "an image",
+                    "style_description": style,
+                    "compositional_deconstruction": {
+                        "background": background.strip(),
+                        "elements": elements,
+                    },
+                }
+            else:
+                items = []
+                for r, rtype, text, clean in placed:
+                    x0, y0, x1, y1 = _region_bbox_frac(r)
+                    item = {"label": "text" if rtype == "text" else "object",
+                            "caption": _strip_trigger_lead(clean) or "a subject"}
+                    if rtype == "text" and text:
+                        item["text"] = text
+                    # Match ComfyUI's native MOSSImageLayoutPrompt exactly:
+                    # enclosing pixel edges, then origin shifted to canvas centre.
+                    item["bbox"] = [
+                        math.floor(round(y0 * height, 9)) - height // 2,
+                        math.floor(round(x0 * width, 9)) - width // 2,
+                        math.ceil(round(y1 * height, 9)) - height // 2,
+                        math.ceil(round(x1 * width, 9)) - width // 2,
+                    ]
+                    items.append(item)
+                summary_parts = [base_prompt.strip(), background.strip()]
+                summary_parts.extend(base_extra)
+                style = ", ".join(s.strip() for s in (aesthetics, lighting, medium)
+                                  if s.strip())
+                if style:
+                    summary_parts.append(style)
+                cap_out = {
+                    "summary": {"caption": ". ".join(
+                        s.rstrip(".") for s in summary_parts if s) or "an image"},
+                    "items": items,
+                    "bbox_coord_space": "abs_centralized",
+                    "bbox_format": "yxyx",
+                }
             base_text = json.dumps(cap_out, ensure_ascii=False,
                                    separators=(",", ":"))
         else:

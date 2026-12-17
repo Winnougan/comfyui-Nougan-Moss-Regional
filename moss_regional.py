@@ -1,10 +1,12 @@
-"""Nougan Moss Regional: single-pass regional prompting and LoRAs for MOSS-Image.
+"""Single-pass regional prompting and LoRAs for native MOSS and Ideogram 4.6.
 
-MOSS-Image is a single-stream DiT. Its native ComfyUI sequence is
-``[target image | text | optional inline references]``; cached reference K/Vs
-are appended to the key/value side only. All prompts are encoded separately,
-concatenated, and routed with an attention allow-mask. Regional LoRA deltas are
-applied per token on top of ComfyUI's normal weight patching.
+MOSS-Image packs ``[target image | text | optional inline references]`` and can
+append cached reference K/V columns. Ideogram 4.6 packs
+``[text | references | target image]`` and drops three assistant-template text
+tokens when references are active. Both models use one single-stream DiT pass;
+only their token offsets differ. Prompts are encoded separately, concatenated,
+and routed with attention allow-masks. Regional LoRA deltas are applied per
+token on top of ComfyUI's normal weight patching.
 """
 
 
@@ -38,12 +40,14 @@ class _Ctx:
         self.txtlen = 0
         self.imglen = 0                 # live target tokens
         self.reflen = 0                 # inline reference tokens
+        self.layout = "moss"           # or "ideogram46"
 
     def clear(self):
         self.token_masks = {}
         self.txtlen = 0
         self.imglen = 0
         self.reflen = 0
+        self.layout = "moss"
 
 
 CTX = _Ctx()
@@ -137,6 +141,10 @@ def _joint_uses_fused_qkv(model_patcher):
     try:
         dm = model_patcher.get_model_object("diffusion_model")
         block = dm.layers[0]
+        # Ideogram 4.6 always has one fused attention.qkv projection. MOSS
+        # checkpoints can use either proj.q/k/v or a repackaged proj.qkv.
+        if hasattr(block, "attention") and hasattr(block.attention, "qkv"):
+            return True
         return bool(getattr(block, "fused_qkv", False))
     except Exception:
         return False
@@ -160,7 +168,7 @@ def _adapt_lora_sd_for_model(sd: dict, model_patcher) -> dict:
             return None
         if ".layers." not in key and "_layers_" not in key:
             return None
-        m = re.match(r"^(.*(?:\.proj|_proj))[._](qkv|q|k|v)\."
+        m = re.match(r"^(.*(?:\.proj|_proj|\.attention|_attention))[._](qkv|q|k|v)\."
                      r"(lora_A|lora_B|lora_down|lora_up)\.weight$", key)
         if not m:
             return None
@@ -189,7 +197,8 @@ def _adapt_lora_sd_for_model(sd: dict, model_patcher) -> dict:
                                     "cannot be split into three equal outputs; "
                                     "left unchanged.", prefix)
                     continue
-                sep = "." if ".proj.qkv." in down_key else "_"
+                sep = ("." if re.search(r"\.(?:proj|attention)\.qkv\.", down_key)
+                       else "_")
                 alpha_key = prefix + sep + "qkv.alpha"
                 alpha = sd.get(alpha_key)
                 for i, name in enumerate(("q", "k", "v")):
@@ -225,7 +234,8 @@ def _adapt_lora_sd_for_model(sd: dict, model_patcher) -> dict:
                 up = torch.cat([ups[n][1] for n in ("q", "k", "v")], dim=0)
             except RuntimeError:
                 continue
-            sep = "." if ".proj.q." in downs["q"][0] else "_"
+            sep = ("." if re.search(r"\.(?:proj|attention)\.q\.", downs["q"][0])
+                   else "_")
             fused = prefix + sep + "qkv"
             out[fused + "." + down_name + ".weight"] = down
             out[fused + "." + up_name + ".weight"] = up.contiguous()
@@ -240,17 +250,26 @@ def _adapt_lora_sd_for_model(sd: dict, model_patcher) -> dict:
 
 
 def _adapt_mask(m, x, kind):
-    """Fit [target | text | inline refs] masks to one MOSS linear input."""
+    """Fit a full joint mask to one backend-specific linear input."""
     if x.ndim != 3:
         return None
     seq = x.shape[1]
     if kind == "joint":
         mm = m if seq == m.shape[1] else None
     elif kind == "text":
-        mm = (m[:, CTX.imglen:CTX.imglen + CTX.txtlen]
-              if seq == CTX.txtlen else None)
+        if seq != CTX.txtlen:
+            mm = None
+        elif CTX.layout == "ideogram46":
+            mm = m[:, :CTX.txtlen]
+        else:
+            mm = m[:, CTX.imglen:CTX.imglen + CTX.txtlen]
     elif kind == "image":
-        mm = m[:, :CTX.imglen] if seq == CTX.imglen else None
+        if seq != CTX.imglen:
+            mm = None
+        elif CTX.layout == "ideogram46":
+            mm = m[:, -CTX.imglen:]
+        else:
+            mm = m[:, :CTX.imglen]
     else:
         mm = None
     if mm is None or mm.shape[0] not in (1, x.shape[0]):
@@ -337,12 +356,15 @@ def _patched_linear(base: torch.nn.Module, token_kind="joint") -> torch.nn.Modul
         patched.__class__ = _regional_class(base.__class__)
         patched.regional_adapters = {}
     patched._regional_token_kind = token_kind
+    # ComfyUI's fused paths (MOSS calls linear_input_act on ffn_down) read the
+    # weight directly and skip forward(), which would silently drop the delta.
+    patched.comfy_force_forward = True
     return patched
 
 
 def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
                  unmaskable: str = "skip") -> int:
-    """Attach one LoRA to MOSS joint, text-refiner, or image-output linears."""
+    """Attach one LoRA to supported joint, text, or image-output linears."""
     lora_sd = _adapt_lora_sd_for_model(lora_sd, model_patcher)
     groups = _normalize_lora_sd(lora_sd)
     diffusion_model = model_patcher.get_model_object("diffusion_model")
@@ -353,7 +375,8 @@ def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
                 and mod.weight.ndim == 2):
             full_lookup[name] = name
             full_lookup[name.replace(".", "_")] = name
-            if name.startswith(("layers.", "text_embedder.", "final_linear_video")):
+            if name.startswith(("layers.", "text_embedder.", "final_linear_video",
+                                "final_layer.linear")):
                 lookup[name] = name
                 lookup[name.replace(".", "_")] = name
                 kinds[name] = ("joint" if name.startswith("layers.")
@@ -400,7 +423,7 @@ def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
                          list(global_keys)[:3])
     if skipped:
         logging.warning("[NouganMossRegional] lora '%s': %d keys didn't match "
-                        "a MOSS-Image layer (e.g. %s).", uid, len(skipped),
+                        "a supported regional layer (e.g. %s).", uid, len(skipped),
                         skipped[:3])
     return patched
 
@@ -538,13 +561,54 @@ def _build_allow(segments, region_img_hard, imglen, restrict_img_attn, device,
     return allow, txt_allow
 
 
-def _build_token_masks(bundle, segments, soft_masks, imglen, batch_rows, device,
-                       reflen=0):
-    """Per-adapter gates for MOSS's [target | text | inline refs] layout."""
+def _build_allow_ideogram(segments, region_img_hard, imglen, restrict_img_attn,
+                          device, reflen=0):
+    """Ideogram 4.6 mask for Q=K=[text | inline references | target]."""
     txtlen = segments[-1][1]
-    length = imglen + txtlen + reflen
-    text0 = imglen
-    ref0 = imglen + txtlen
+    length = txtlen + reflen + imglen
+    t0, t1 = 0, txtlen
+    r0, r1 = txtlen, txtlen + reflen
+    i0, i1 = txtlen + reflen, length
+    allow = torch.zeros(length, length, dtype=torch.bool, device=device)
+
+    for s, e in segments:               # prompts are mutually isolated
+        allow[s:e, s:e] = True
+
+    b0, b1 = segments[0]                # base prompt is global scene context
+    allow[b0:b1, i0:i1] = True
+    allow[i0:i1, b0:b1] = True
+
+    for r, (s, e) in enumerate(segments[1:]):
+        allow[s:e, i0:i1] |= region_img_hard[r][None, :]
+        allow[i0:i1, s:e] |= region_img_hard[r][:, None]
+
+    if restrict_img_attn and region_img_hard.shape[0] > 0:
+        shared = (region_img_hard.T.float() @ region_img_hard.float()) > 0
+        bg = ~region_img_hard.any(dim=0)
+        img_allow = shared | bg[None, :] | bg[:, None]
+        img_allow |= torch.eye(imglen, dtype=torch.bool, device=device)
+        allow[i0:i1, i0:i1] = img_allow
+    else:
+        allow[i0:i1, i0:i1] = True
+
+    # Ideogram references are packed into both the query and key/value sides.
+    # They remain global and never receive regional LoRA gates.
+    if reflen:
+        allow[:, r0:r1] = True
+        allow[r0:r1, :] = True
+    return allow, None
+
+
+def _build_token_masks(bundle, segments, soft_masks, imglen, batch_rows, device,
+                       reflen=0, layout="moss"):
+    """Per-adapter gates for MOSS or Ideogram 4.6 token order."""
+    txtlen = segments[-1][1]
+    if layout == "ideogram46":
+        length = txtlen + reflen + imglen
+        text0, ref0, img0 = 0, txtlen, txtlen + reflen
+    else:
+        length = imglen + txtlen + reflen
+        text0, ref0, img0 = imglen, imglen + txtlen, 0
     row = {}
 
     def bump(uid, vec):
@@ -555,15 +619,15 @@ def _build_token_masks(bundle, segments, soft_masks, imglen, batch_rows, device,
         seg_idx, mask_idx = spec["seg"], spec["mask_idx"]
         vec = torch.zeros(length, device=device)
         if seg_idx is None:
-            vec[:imglen] = weight
-            vec[text0:ref0] = weight
+            vec[img0:img0 + imglen] = weight
+            vec[text0:text0 + txtlen] = weight
             if reflen:
-                vec[ref0:] = weight
+                vec[ref0:ref0 + reflen] = weight
             if bundle.get("base_loras_exclude_regions") and len(soft_masks):
                 union = soft_masks.max(dim=0).values
-                vec[:imglen] = weight * (1.0 - union)
+                vec[img0:img0 + imglen] = weight * (1.0 - union)
         else:
-            vec[:imglen] = soft_masks[mask_idx] * weight
+            vec[img0:img0 + imglen] = soft_masks[mask_idx] * weight
             s, e = segments[seg_idx]
             vec[text0 + s:text0 + e] = weight
             # Inline reference tokens intentionally remain zero.
@@ -599,21 +663,26 @@ def _build_token_masks(bundle, segments, soft_masks, imglen, batch_rows, device,
 # ---------------------------------------------------------------------------#
 
 _MASK_MODE: dict = {}       # (L, device, dtype) -> "add" | "bool" | "tiled"
-_ADD_CACHE: dict = {}       # (id(mask), dtype) -> additive fp bias
+_ADD_CACHE: dict = {}       # (id(mask), dtype) -> (mask, additive fp bias)
+_ADD_CACHE_MAX = 4
 
 
 def _additive_mask(mask: torch.Tensor, dtype) -> torch.Tensor:
     """Convert a bool mask to an additive fp bias (finfo.min at masked spots)."""
     key = (id(mask), dtype)
     got = _ADD_CACHE.get(key)
-    if got is None or got.device != mask.device:
-        _ADD_CACHE.clear()
+    # The entry keeps its source mask alive and checks identity: id() values are
+    # reused after garbage collection and could return another run's mask.
+    if got is None or got[0] is not mask or got[1].device != mask.device:
+        while len(_ADD_CACHE) >= _ADD_CACHE_MAX:
+            _ADD_CACHE.pop(next(iter(_ADD_CACHE)))
         neg = torch.finfo(dtype).min if dtype.is_floating_point else -1e9
         got = torch.zeros(
             mask.shape, dtype=dtype, device=mask.device
         ).masked_fill_(~mask, neg)
-        _ADD_CACHE[key] = got
-    return got
+        _ADD_CACHE[key] = (mask, got)
+        return got
+    return got[1]
 
 
 def _tiled_attention(q, k, v, mask, tile=1024):
@@ -743,11 +812,32 @@ def _native_reference_lengths(rest, kwargs):
     cached = 0
     if torch.is_tensor(ref_kv) and ref_kv.ndim >= 5:
         cached = int(ref_kv.shape[3])
+    # Except for the "index" methods, native MOSS turns ref_latents into cached
+    # K/V inside forward (hooks, no inference mode), replacing any ref_kv.
+    if inline and kwargs.get("ref_latents_method") not in (
+            "index", "index_timestep_zero"):
+        return 0, inline
     return inline, cached
 
 
+def _ideogram_reference_info(model, kwargs):
+    """Return (reference tokens, trimmed text tokens) for native Ideogram 4.6."""
+    refs = kwargs.get("ref_latents")
+    if not refs or getattr(model, "ref_latent_proj", None) is None:
+        return 0, 0
+    inline = 0
+    for ref in refs:
+        if torch.is_tensor(ref) and ref.ndim >= 4:
+            # Native 4.6 packs each 2x2 latent-cell group into one ref token.
+            inline += ((int(ref.shape[-2]) + 1) // 2) * \
+                      ((int(ref.shape[-1]) + 1) // 2)
+    # The causal encoder's final '<|im_start|>assistant\n' span is removed by
+    # the native model whenever references are active.
+    return inline, 3
+
+
 def _merge_attention_mask(existing, regional):
-    """Add MOSS's optional context bias without discarding regional routing."""
+    """Compose native padding/context bias with regional routing."""
     if existing is None:
         return regional
     if existing.dtype == torch.bool:
@@ -766,7 +856,13 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
         transformer_options = {}
     bundle = transformer_options.get(BUNDLE_KEY)
     model = executor.class_obj
-    reflen, kv_reflen = _native_reference_lengths(rest, kwargs)
+    backend = bundle.get("backend", "moss") if bundle is not None else "moss"
+    text_trim = 0
+    if backend == "ideogram46":
+        reflen, text_trim = _ideogram_reference_info(model, kwargs)
+        kv_reflen = 0
+    else:
+        reflen, kv_reflen = _native_reference_lengths(rest, kwargs)
 
     if (bundle is None or context is None
             or transformer_options.get(CONSUMED_KEY)
@@ -775,7 +871,9 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
                         transformer_options=transformer_options, **kwargs)
 
     bs = x.shape[0]
-    h_, w_ = int(x.shape[-2]), int(x.shape[-1])  # MOSS has no extra patchify
+    # Both native models receive an already packed VAE grid here: one target
+    # token per latent cell (Ideogram's 2x2 VAE patches are packed beforehand).
+    h_, w_ = int(x.shape[-2]), int(x.shape[-1])
     imglen = h_ * w_
     device = x.device
     cond_or_uncond = transformer_options.get("cond_or_uncond", [0])
@@ -785,10 +883,21 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
     for c in cond_or_uncond:
         batch_rows.extend([c == 0] * per)
     batch_rows = (batch_rows + [True] * bs)[:bs]
+    if not any(batch_rows):
+        # A separate uncond call must not reset the adaptive-mask state.
+        return executor(x, timesteps, context, *rest,
+                        transformer_options=transformer_options, **kwargs)
 
-    segments = bundle["segments"]
+    segments = list(bundle["segments"])
     txtlen = bundle["txt_total"]
-    ck = (h_, w_, bs, tuple(batch_rows), str(device), txtlen, reflen, kv_reflen)
+    if text_trim:
+        # Native Ideogram drops this suffix only from the end of the combined
+        # user prompt, so earlier segment offsets remain unchanged.
+        s, e = segments[-1]
+        segments[-1] = (s, max(s, e - text_trim))
+        txtlen = max(0, txtlen - text_trim)
+    ck = (h_, w_, bs, tuple(batch_rows), str(device), txtlen,
+          reflen, kv_reflen, backend)
     rt = bundle.get("_rt")
     if rt is None or rt.get("key") != ck:
         rt = {"key": ck, "token_masks": None, "masks_built": False,
@@ -841,21 +950,28 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
         if bundle.get("exclusive_masks", True):
             soft = _exclusive_soft(soft)
         hard = soft > 0.5
-        allow, txt_allow = _build_allow(
-            segments, hard, imglen, rt.get("restrict_now", False), device,
-            reflen=reflen, kv_reflen=kv_reflen)
+        if backend == "ideogram46":
+            allow, txt_allow = _build_allow_ideogram(
+                segments, hard, imglen, rt.get("restrict_now", False), device,
+                reflen=reflen)
+        else:
+            allow, txt_allow = _build_allow(
+                segments, hard, imglen, rt.get("restrict_now", False), device,
+                reflen=reflen, kv_reflen=kv_reflen)
         if all(batch_rows):
             joint = allow[None, None]
-            txtm = txt_allow[None, None]
+            txtm = txt_allow[None, None] if txt_allow is not None else None
         else:
             joint = allow[None].repeat(bs, 1, 1)
-            txtm = txt_allow[None].repeat(bs, 1, 1)
+            txtm = (txt_allow[None].repeat(bs, 1, 1)
+                    if txt_allow is not None else None)
             for i, regional in enumerate(batch_rows):
                 if not regional:
                     joint[i] = True
-                    txtm[i] = True
+                    if txtm is not None:
+                        txtm[i] = True
             joint = joint[:, None]
-            txtm = txtm[:, None]
+            txtm = txtm[:, None] if txtm is not None else None
         rt.update(soft=soft, joint=joint, txtm=txtm, masks_built=True, hard=hard)
     soft, joint, txtm = rt["soft"], rt["joint"], rt["txtm"]
 
@@ -883,24 +999,32 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
                             rt["aff"] = torch.zeros(
                                 len(segments) - 1, imglen,
                                 dtype=torch.float32, device=q.device)
-                        # MOSS calls the override before ComfyUI's head reshape.
+                        # MOSS calls before head reshape (3D); Ideogram 4.6
+                        # supplies already reshaped 4D attention tensors.
                         if q.ndim == 3:
                             head_dim = q.shape[-1] // heads
                             qh = q.view(qb, qlen, heads, head_dim).transpose(1, 2)
                             kh = k.view(qb, klen, heads, head_dim).transpose(1, 2)
                         else:
                             qh, kh = q, k
-                        q_img = qh[:, :, :imglen]
+                        if backend == "ideogram46":
+                            q_img = qh[:, :, -imglen:]
+                            text0 = 0
+                        else:
+                            q_img = qh[:, :, :imglen]
+                            text0 = imglen
                         scale_ = q_img.shape[-1] ** -0.5
                         region_spans = list(segments[1:])
                         for chunk_start in range(0, len(region_spans), 4):
                             chunk = region_spans[chunk_start:chunk_start + 4]
-                            k_chunks = [kh[:, :, imglen + s:imglen + e]
+                            k_chunks = [kh[:, :, text0 + s:text0 + e]
                                         for s, e in chunk]
                             k_cat = torch.cat(k_chunks, dim=2)
                             att = torch.einsum("bhid,bhjd->bhij", q_img, k_cat) * scale_
                             offset = 0
                             for ci, (s, e) in enumerate(chunk):
+                                if e <= s:
+                                    continue
                                 ridx = chunk_start + ci
                                 kl = e - s
                                 att_r = att[:, :, :, offset:offset + kl]
@@ -908,7 +1032,7 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
                                 a = att_r.amax(dim=3).float().mean(dim=1)
                                 a = a[rows_t[:a.shape[0]]].sum(dim=0)
                                 rt["aff"][ridx] += a
-        elif qlen == txtlen and klen == txtlen:
+        elif txtm is not None and qlen == txtlen and klen == txtlen:
             sel = txtm
         if sel is not None and sel.shape[0] not in (1, qb):
             sel = None
@@ -920,13 +1044,15 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
 
     if rt["token_masks"] is None:
         rt["token_masks"] = _build_token_masks(
-            bundle, segments, soft, imglen, batch_rows, device, reflen=reflen)
+            bundle, segments, soft, imglen, batch_rows, device, reflen=reflen,
+            layout=backend)
     transformer_options[CONSUMED_KEY] = True
     transformer_options["optimized_attention_override"] = override
     CTX.token_masks = rt["token_masks"]
     CTX.txtlen = txtlen
     CTX.imglen = imglen
     CTX.reflen = reflen
+    CTX.layout = backend
     try:
         return executor(x, timesteps, context, *rest,
                         transformer_options=transformer_options, **kwargs)
@@ -1088,6 +1214,7 @@ class NouganMossRegionalPrompt:
     def build(self, conditioning, mask, loras=None, prev_regions=None):
         region = {
             "cond": conditioning[0][0],
+            "cond_extra": dict(conditioning[0][1]),
             "mask": mask,
             "loras": list(loras or []),
         }
@@ -1098,22 +1225,35 @@ def _clone_for_regional(model):
     return model.clone()
 
 
-def _require_native_moss(model):
+def _require_supported_model(model):
+    """Return the native backend name, rejecting lookalike forward paths."""
     try:
         dm = model.get_model_object("diffusion_model")
     except Exception as exc:
-        raise ValueError("Nougan Moss Regional requires a native MOSS-Image MODEL.") from exc
-    if (type(dm).__name__ != "MOSSImage" or not hasattr(dm, "layers")
-            or not hasattr(dm, "text_embedder")):
         raise ValueError(
-            "Nougan Moss Regional requires ComfyUI's native MOSS-Image model "
-            "(comfy.ldm.moss_image.model.MOSSImage). The legacy HF-directory "
-            "plugin uses a different forward path and is not supported.")
-    return dm
+            "Nougan Moss Regional requires a native MOSS-Image or Ideogram "
+            "4.6 Dev MODEL.") from exc
+    name = type(dm).__name__
+    if (name == "MOSSImage" and hasattr(dm, "layers")
+            and hasattr(dm, "text_embedder")):
+        return "moss"
+    if name == "Ideogram4Transformer2DModel" and hasattr(dm, "layers"):
+        if (getattr(dm, "ref_latent_proj", None) is not None
+                and getattr(dm, "reference_latent_indicator", None) is not None):
+            return "ideogram46"
+        raise ValueError(
+            "This node supports native Ideogram 4.6 Dev, identified by its "
+            "reference-latent modules. Older Ideogram 4 checkpoints use a "
+            "different release path and are not enabled.")
+    raise ValueError(
+        "Nougan Moss Regional requires ComfyUI's native MOSS-Image model "
+        "(comfy.ldm.moss_image.model.MOSSImage) or native Ideogram 4.6 Dev "
+        "(comfy.ldm.ideogram4.model.Ideogram4Transformer2DModel with reference "
+        "support). Legacy HF-directory plugins are not supported.")
 
 
 class NouganMossApplyRegional:
-    """Patch a native MOSS-Image model for single-pass regional generation."""
+    """Patch native MOSS-Image or Ideogram 4.6 for single-pass regions."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1197,7 +1337,7 @@ class NouganMossApplyRegional:
     def apply(self, model, conditioning, regions, restrict_img_attn,
               exclusive_masks=False, adaptive_masks="refine boxes", adaptive_steps=2,
               adaptive_threshold=0.85, base_loras_exclude_regions=False,
-              region_lock_strength=0.35, region_lock_start=0.25,
+              region_lock_strength=0.0, region_lock_start=0.25,
               region_lock_end=0.70, restrict_end_percent=1.0,
               unmaskable_layers="apply globally", base_loras=None):
         if len(conditioning) != 1:
@@ -1205,7 +1345,7 @@ class NouganMossApplyRegional:
                             "using the first.", len(conditioning))
         base_cond, base_extra = conditioning[0][0], dict(conditioning[0][1])
 
-        _require_native_moss(model)
+        backend = _require_supported_model(model)
         m = _clone_for_regional(model)
 
         # ---- concatenate prompts, record segments ----
@@ -1216,10 +1356,41 @@ class NouganMossApplyRegional:
             off += c.shape[1]
         combined = torch.cat(chunks, dim=1)
 
+        if backend == "ideogram46":
+            # Ideogram's native model uses this mask to isolate padded text.
+            # Every prompt was encoded separately, so concatenate its mask too
+            # instead of accidentally applying only the base prompt's length.
+            extras = [base_extra] + [r.get("cond_extra", {}) for r in regions]
+            masks = [extra.get("attention_mask") for extra in extras]
+            if any(mask is not None for mask in masks):
+                first = next(mask for mask in masks if mask is not None)
+                aligned = []
+                for mask, chunk in zip(masks, chunks):
+                    if mask is None:
+                        mask = torch.ones(
+                            chunk.shape[:2], dtype=first.dtype, device=first.device)
+                    aligned.append(mask.to(device=first.device, dtype=first.dtype))
+                base_extra["attention_mask"] = torch.cat(aligned, dim=1)
+
+        # MOSS prompt/image weighting: one bias value per text token, so it has
+        # to grow with the combined prompt or the native model crashes.
+        if backend == "moss":
+            extras = [base_extra] + [r.get("cond_extra", {}) for r in regions]
+            biases = [extra.get("context_attention_bias") for extra in extras]
+            first = next((b for b in biases if b is not None), None)
+            if first is not None:
+                base_extra["context_attention_bias"] = torch.cat([
+                    first.new_zeros((first.shape[0], chunk.shape[1]))
+                    if bias is None else
+                    bias.to(first).expand(first.shape[0], -1)
+                    for bias, chunk in zip(biases, chunks)], dim=1)
+
         # ---- attach LoRAs ----
         lora_specs = []
         for entry in (base_loras or []):
             uid = f"nmr{next(_UID)}"
+            # Base LoRAs are whole-image adapters: non-spatial layers must not
+            # inherit the regional default and silently disappear.
             n = _inject_lora(m, entry["sd"], uid, entry["strength"],
                              unmaskable="apply globally")
             logging.info("[NouganMossRegional] base lora '%s': %d layers",
@@ -1249,6 +1420,7 @@ class NouganMossApplyRegional:
                 restrict_end_sigma = -1.0  # unknown sampling: never release
 
         bundle = {
+            "backend": backend,
             "segments": segments,
             "txt_total": off,
             "masks": [r["mask"] for r in regions],
