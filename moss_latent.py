@@ -1,6 +1,6 @@
 """Nougan Moss Empty Latent Image.
 
-MOSS-Image uses the FLUX.2 VAE: 128-channel latents, 8x spatial compression,
+MOSS-Image uses the FLUX.2 VAE: 128-channel latents, 16x spatial compression,
 and pixel dimensions snapped to multiples of 16. Aspect presets start near
 1 MP; the megapixels control scales their area, with an optional 2048 px cap.
 """
@@ -35,7 +35,7 @@ PRESET_LABELS = [p[0] for p in ASPECT_PRESETS]
 PRESET_MAP = {p[0]: (p[1], p[2]) for p in ASPECT_PRESETS}
 
 LATENT_CHANNELS = 128  # FLUX.2 VAE
-SPATIAL_FACTOR = 8     # VAE downscale
+SPATIAL_FACTOR = 16    # VAE downscale
 SNAP = 16              # MOSS-Image pixel dimensions
 MAX_SIDE_2K = 2048
 

@@ -302,3 +302,22 @@ assert (restored - baseline).abs().max() < 1e-6
 print("14) Apply Regional node end-to-end + clean restoration: ok")
 
 print("\nAll native MOSS regional tests passed.")
+
+
+# Regression: base LoRAs are whole-image, so non-maskable layers must be patched.
+_orig_require = mr._require_native_moss
+mr._require_native_moss = lambda m: model
+try:
+    _p = comfy.model_patcher.ModelPatcher(
+        Container(model), load_device="cpu", offload_device="cpu")
+    _o, _i = model.video_embedder.weight.shape
+    _e = {"sd": {"diffusion_model.video_embedder.lora_A.weight": torch.randn(2, _i),
+                 "diffusion_model.video_embedder.lora_B.weight": torch.randn(_o, 2)},
+          "strength": 1.0, "label": "base-global"}
+    _out, _ = mr.NouganMossApplyRegional().apply(
+        _p, [[torch.randn(1, 3, 24), {}]], [], False,
+        region_lock_strength=0.0, base_loras=[_e])
+    assert "diffusion_model.video_embedder.weight" in _out.patches, _out.patches.keys()
+finally:
+    mr._require_native_moss = _orig_require
+print("15) base LoRA non-maskable layers applied globally: ok")

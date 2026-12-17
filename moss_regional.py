@@ -1220,7 +1220,8 @@ class NouganMossApplyRegional:
         lora_specs = []
         for entry in (base_loras or []):
             uid = f"nmr{next(_UID)}"
-            n = _inject_lora(m, entry["sd"], uid, entry["strength"])
+            n = _inject_lora(m, entry["sd"], uid, entry["strength"],
+                             unmaskable="apply globally")
             logging.info("[NouganMossRegional] base lora '%s': %d layers",
                          entry["label"], n)
             lora_specs.append({"uid": uid, "weight": 1.0, "seg": None,

@@ -199,3 +199,32 @@ assert r13[1]["loras"] == [], "missing lora must be skipped, not crash"
 print("13) missing-lora tolerance: ok")
 
 print("\nall bridge tests passed (incl. lora assignment)")
+
+
+# Regression: valid JSON with loosely typed fields must not crash either importer.
+def _test_loose_json():
+    import torch
+    from moss_builder import NouganMossRegionalBuilder
+    from layout_bridge import NouganMossRegionsFromLayout
+
+    class Clip:
+        def tokenize(self, t): return t
+        def encode_from_tokens_scheduled(self, t): return [[torch.zeros(1, 2, 4), {}]]
+
+    items = '"items":[{"label":"object","caption":"a knight","bbox":[-256,-512,256,0]}]'
+    cases = ['{"summary":"a courtyard",' + items + '}',
+             '{"summary":42,' + items + '}',
+             '{"width":"1024px","height":"1024px",' + items + '}',
+             '{"width":"big",' + items + '}',
+             '{"style_description":"oil painting","high_level_description":"x"}',
+             '{"compositional_deconstruction":"a knight"}',
+             '{"compositional_deconstruction":{"elements":5}}']
+    for j in cases:
+        NouganMossRegionalBuilder().build(Clip(), 1024, 1024, 0, 0, "", "", "", "", "",
+                                          "", "always", "", import_json=j)
+        NouganMossRegionsFromLayout().build(Clip(), j, 1024, 1024, 0, 0, "normalized",
+                                            "yx", "", True, True, False, "", "", "")
+    print("loosely typed JSON (Builder + Regions from Layout): ok")
+
+
+_test_loose_json()

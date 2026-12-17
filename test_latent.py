@@ -23,10 +23,10 @@ for label, (bw, bh) in PRESET_MAP.items():
     assert bw % SNAP == 0 and bh % SNAP == 0, label
 print("1) presets are /16: ok")
 
-# ---- 2. 1:1 at 1.0 MP == 1024x1024, FLUX.2 latent [b,128,H/8,W/8]
+# ---- 2. 1:1 at 1.0 MP == 1024x1024, FLUX.2 latent [b,128,H/16,W/16]
 lat, w, h = node.generate("1:1   (1024 x 1024) square", 1.0, True, 2)
 assert (w, h) == (1024, 1024)
-assert lat["samples"].shape == (2, 128, 128, 128), lat["samples"].shape
+assert lat["samples"].shape == (2, 128, 64, 64), lat["samples"].shape
 print("2) 1:1 @1MP + latent shape: ok")
 
 # ---- 3. megapixels scales area, preserves ratio, snaps to 16

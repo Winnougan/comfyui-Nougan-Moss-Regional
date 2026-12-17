@@ -18,6 +18,34 @@ import torch.nn.functional as F
 
 
 def _loads_caption(text: str):
+    """Parse the caption JSON and normalise loosely typed fields."""
+    data = _parse_caption_json(text)
+    return None if data is None else _normalize_caption(data)
+
+
+def _normalize_caption(data: dict) -> dict:
+    """Coerce fields that LLM captioners often return in the wrong shape."""
+    out = dict(data)
+    for key, text_key in (("summary", "caption"),
+                          ("style_description", "aesthetics"),
+                          ("compositional_deconstruction", "background")):
+        if key in out and not isinstance(out[key], dict):
+            v = out[key]
+            out[key] = {text_key: v} if isinstance(v, str) else {}
+    cd = out.get("compositional_deconstruction")
+    if cd and "elements" in cd and not isinstance(cd["elements"], list):
+        out["compositional_deconstruction"] = dict(cd, elements=[])
+    for key in ("width", "height"):
+        if key in out:
+            m = re.match(r"\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$", str(out[key]), re.I)
+            if m and float(m.group(1)) >= 1:
+                out[key] = int(float(m.group(1)))
+            else:
+                out.pop(key)  # unusable: fall back to the node's own size
+    return out
+
+
+def _parse_caption_json(text: str):
     """Parse the caption JSON; tolerate markdown fences and stray prose."""
     if not text or not text.strip():
         return None
