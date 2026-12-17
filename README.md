@@ -53,6 +53,7 @@ The Builder turns your canvas into three things:
 Apply Regional combines the prompt tokens, patches a clone of the MOSS model, and routes attention and LoRA effects using the region masks. KSampler then runs normally.
 
 ### Single-pass regional attention
+<img width="2360" height="1060" alt="03-attention-routing" src="https://github.com/user-attachments/assets/3658aca4-3686-40ba-9e35-d81a8ba55cde" />
 
 MOSS-Image's native sequence is:
 
@@ -77,6 +78,7 @@ It records each prompt's token span and builds an attention allow-mask:
 This happens inside each normal diffusion-model call. It does **not** generate every region in a separate full-image sampling pass and stitch the results together.
 
 ### Region-masked LoRAs
+<img width="2400" height="1380" alt="04-lora-masking" src="https://github.com/user-attachments/assets/75d4c7a6-3acf-4104-816e-60b92b62f483" />
 
 A normal LoRA changes model weights everywhere. Nougan Moss Regional instead computes supported LoRA deltas on activations and multiplies each delta by a token mask:
 
@@ -162,6 +164,7 @@ Add **Nougan Moss Empty Latent Image** and **Nougan Moss Regional Builder (canva
 Choose an aspect ratio and megapixel area in the latent node. Dimensions snap to multiples of 16. Start at 1.0 MP and batch size 1 while testing.
 
 ### 3. Wire the graph
+<img width="4960" height="1640" alt="01-basic-wiring" src="https://github.com/user-attachments/assets/f05211f0-981d-468f-8aab-54381b3d8fec" />
 
 ```text
 Native MOSS CLIP ───────────────────────────────> Builder.clip
@@ -405,6 +408,7 @@ Existing MOSS context-attention bias is preserved and combined with the regional
 Use **Nougan Moss Regional Detailer** only when the main result needs local cleanup or stronger subject identity. It adds extra sampling work per processed crop.
 
 ### Wiring
+<img width="2960" height="1860" alt="02-detailer-wiring" src="https://github.com/user-attachments/assets/baf96854-e9fa-4408-8111-01bde7695e1e" />
 
 ```text
 KSampler.LATENT ────────────────────────────────> VAE Decode.samples
@@ -443,6 +447,7 @@ Higher denoise values push harder on likeness but recompose more content. Values
 In `auto`, small regions are detailed normally, sufficiently large character/full-body regions switch to face/head-only detailing, and very large regions are skipped. `full region` and `face/head only` override that policy. The `applied_masks` output shows which areas were composited.
 
 ## Native layout JSON
+<img width="2380" height="1360" alt="05-layout-json" src="https://github.com/user-attachments/assets/ea55f58c-bca5-4bd0-9a6b-fe0f1d57a510" />
 
 You normally do not need to write JSON yourself. With `layout_in_base = full JSON`, the Builder generates it from the canvas. A simplified example for a 1024×1024 image is:
 
