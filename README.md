@@ -1,10 +1,10 @@
 # Nougan Moss Regional
 
-Regional prompting and per-region LoRAs for **MOSS-Image in ComfyUI**, using **one diffusion-model pass per sampling step**.
+Regional prompting and per-region LoRAs for **native MOSS-Image and Ideogram 4.6 Dev in ComfyUI**, using **one diffusion-model pass per sampling step**.
 
-Draw rectangles or freehand lasso shapes, give each area its own prompt and LoRAs, and keep a shared base prompt for the overall scene. The node also emits MOSS-native layout JSON, supports native reference latents, and includes an optional detector-guided detailer.
+Draw rectangles or freehand lasso shapes, give each area its own prompt and LoRAs, and keep a shared base prompt for the overall scene. The node emits model-native MOSS or Ideogram layout JSON, supports native reference latents, and includes an optional detector-guided detailer. The model and text encoder are detected automatically; there is no backend selector to configure.
 
-Adapted from [ComfyUI-Krea2-Regional](https://github.com/januspluto/ComfyUI-Krea2-Regional), with a MOSS-native backend rather than a rename of the Krea implementation.
+Adapted from [ComfyUI-Krea2-Regional](https://github.com/januspluto/ComfyUI-Krea2-Regional), with native MOSS and Ideogram backends rather than a rename of the Krea implementation. The package keeps its original **Nougan Moss Regional** name.
 
 ## Contents
 
@@ -17,7 +17,7 @@ Adapted from [ComfyUI-Krea2-Regional](https://github.com/januspluto/ComfyUI-Krea
 - [Using the canvas builder](#using-the-canvas-builder)
 - [Apply Regional settings](#apply-regional-settings)
 - [LoRAs](#loras)
-- [Native MOSS references](#native-moss-references)
+- [Native references](#native-references)
 - [Optional regional detailer](#optional-regional-detailer)
 - [Native layout JSON](#native-layout-json)
 - [Lower-level and headless nodes](#lower-level-and-headless-nodes)
@@ -32,13 +32,13 @@ Adapted from [ComfyUI-Krea2-Regional](https://github.com/januspluto/ComfyUI-Krea
 - Assign one or more LoRAs to an individual region, or to the whole image as base LoRAs.
 - Mark a region as **text** and supply the exact characters to render, plus a separate lettering/style description.
 - Keep global scene, background, lighting, aesthetic, and medium descriptions in a shared base prompt.
-- Supply MOSS with native structured layout guidance as well as attention routing.
+- Supply MOSS or Ideogram with native structured layout guidance as well as attention routing.
 - Optionally refine drawn boxes toward subject-shaped masks during the early sampling steps.
 - Optionally restrict cross-region image attention, resolve mask overlaps, and anchor already-formed regions.
-- Use native MOSS inline references and cached reference key/value tensors as global context.
+- Use native MOSS or Ideogram 4.6 references as global context.
 - Optionally run a second-pass, detector-guided regional detailer after the main image is generated.
 
-A drawn box with no prompt is skipped. The box alone does not tell MOSS what to create.
+A drawn box with no prompt is skipped. The box alone does not tell the model what to create.
 
 ## How it works
 
@@ -50,18 +50,19 @@ The Builder turns your canvas into three things:
 2. One **conditioning and mask** for each regional subject.
 3. Separate **regional and base LoRA lists**.
 
-Apply Regional combines the prompt tokens, patches a clone of the MOSS model, and routes attention and LoRA effects using the region masks. KSampler then runs normally.
+Apply Regional combines the prompt tokens, patches a clone of the native model, and routes attention and LoRA effects using the region masks. The normal MOSS or Ideogram sampler then runs on that patched clone.
 
 ### Single-pass regional attention
 <img width="2360" height="1060" alt="03-attention-routing" src="https://github.com/user-attachments/assets/43fd4ba7-32cf-4efc-b7d8-8868f136735c" />
 
-MOSS-Image's native sequence is:
+The two native models use different token orders:
 
 ```text
-[target image | text | optional inline references]
+MOSS-Image:   [target image | text | optional inline references]
+Ideogram 4.6: [text | optional references | target image]
 ```
 
-Apply Regional concatenates the encoded prompts in this order:
+Apply Regional detects the native model and handles those offsets automatically. MOSS can also add cached reference key/value columns. For both backends, Apply Regional concatenates the encoded prompts in this order:
 
 ```text
 [base prompt | region 1 prompt | region 2 prompt | ...]
@@ -73,7 +74,8 @@ It records each prompt's token span and builds an attention allow-mask:
 - A region prompt attends to its own region rather than every other region.
 - Prompt segments are isolated from one another.
 - Inline and cached references remain global context.
-- Existing MOSS `context_attention_bias` values are added to the regional mask rather than discarded.
+- Existing MOSS `context_attention_bias` values and native Ideogram padding masks are combined with the regional mask rather than discarded.
+- When Ideogram references are active, the backend mirrors the native model's three-token assistant-suffix removal and 2×2 latent-cell reference packing.
 
 This happens inside each normal diffusion-model call. It does **not** generate every region in a separate full-image sampling pass and stitch the results together.
 
@@ -88,20 +90,20 @@ output += region_mask × strength × LoRA_delta(input)
 
 A character LoRA can therefore affect its own image and prompt tokens without applying the same character delta to every other subject. Base LoRAs receive a global mask; they can optionally be excluded from drawn subject regions.
 
-The implementation handles native joint layers, the text refiner, the image-output projection, PEFT/diffusers and kohya LoRA formats, linear LoKr adapters, and both fused and separate joint QKV layouts.
+The implementation handles native joint layers, MOSS's text refiner, both models' image-output projections, PEFT/diffusers and kohya LoRA formats, linear LoKr adapters, and both fused and separate joint QKV layouts. Ideogram's fused `attention.qkv` and MOSS's `proj` naming are both recognized.
 
 ### Native layout guidance
 
-With `layout_in_base = full JSON`, the Builder also puts MOSS-native `summary` and `items` JSON into the base prompt. This tells MOSS what should be placed where before attention routing is applied.
+With `layout_in_base = full JSON`, the Builder also puts native layout JSON into the base prompt. A MOSS text encoder produces MOSS's `summary` / `items` schema; an Ideogram text encoder produces `high_level_description`, `style_description`, and `compositional_deconstruction`. This tells the loaded model what should be placed where before attention routing is applied.
 
 The two mechanisms are complementary:
 
-- **Layout JSON** gives MOSS semantic placement guidance.
+- **Layout JSON** gives the loaded model semantic placement guidance.
 - **Attention masks and LoRA gates** enforce regional prompt and adapter routing.
 
 ### Adaptive masks
 
-With `adaptive_masks = refine boxes`, the node observes prompt-to-image attention during the first model calls. It then refines the routing masks toward the subjects MOSS is actually forming, while keeping discovery near the drawn boxes.
+With `adaptive_masks = refine boxes`, the node observes prompt-to-image attention during the first model calls. It then refines the routing masks toward the subjects the model is actually forming, while keeping discovery near the drawn boxes.
 
 `free (ignore boxes)` removes that spatial prior and lets the discovered regions compete more freely. Use `off` when you want the original masks to remain fixed.
 
@@ -115,11 +117,14 @@ The detailer is separate from the single-pass regional sampler. It runs after th
 
 ## Requirements
 
-- A current ComfyUI with **native MOSS-Image support**; ComfyUI 0.42.0 or later is the baseline used by this package.
-- A native MOSS-Image model, its Qwen3.5 text encoder, and the FLUX.2 VAE.
-- LoRAs trained for the MOSS model architecture you are using.
+- A current ComfyUI containing the native model implementation you intend to use. ComfyUI 0.42.0 is the MOSS baseline; Ideogram 4.6 additionally requires ComfyUI's native 4.6 reference-latent implementation and scheduler nodes.
+- **For MOSS:** a native MOSS-Image model, its Qwen3.5 text encoder, and the FLUX.2 VAE.
+- **For Ideogram:** a native Ideogram 4.6 Dev model, its matching text encoder, and its native VAE.
+- LoRAs trained for the exact model architecture you are using.
 
-The loaded `MODEL` must use ComfyUI's native `comfy.ldm.moss_image.model.MOSSImage` implementation. GGUF and other quantized checkpoints are supported when their loader still returns that native implementation.
+For MOSS, the loaded `MODEL` must expose `comfy.ldm.moss_image.model.MOSSImage`. GGUF and other quantized checkpoints are supported when their loader still returns that native implementation.
+
+For Ideogram, the model must expose `comfy.ldm.ideogram4.model.Ideogram4Transformer2DModel` **with** `ref_latent_proj` and `reference_latent_indicator`. Those native modules distinguish the supported 4.6 path. Older Ideogram 4 checkpoints are rejected explicitly rather than run through an untested path.
 
 The legacy OpenMOSS HF-directory plugin uses a different forward path and is intentionally rejected with a clear error. File-format support does not make a LoRA trained for an unrelated model architecture compatible.
 
@@ -144,8 +149,8 @@ This package does not install additional Python dependencies.
 | Node | Purpose | Typical use |
 |---|---|---|
 | **Nougan Moss Regional Builder (canvas)** | Draw regions, edit prompts, assign LoRAs, import layouts | Main setup node |
-| **Nougan Moss Apply Regional** | Combine conditioning and patch a cloned MOSS model | Between the loaders and KSampler |
-| **Nougan Moss Empty Latent Image** | Create correctly shaped 128-channel MOSS latents | Main generation |
+| **Nougan Moss Apply Regional** | Combine conditioning and patch a cloned native model | Between the loaders and sampler |
+| **Nougan Moss Empty Latent Image** | Create correctly shaped 128-channel MOSS or Ideogram latents | Main generation |
 | **Nougan Moss Regional Detailer** | Refine individual subjects after generation | Optional second pass |
 | **Nougan Moss Regional LoRA** | Build a LoRA chain manually | Advanced/headless workflows |
 | **Nougan Moss Regional Prompt** | Build a region chain from conditioning and a mask | Advanced/headless workflows |
@@ -153,17 +158,19 @@ This package does not install additional Python dependencies.
 
 ## Quick start
 
-### 1. Load MOSS normally
+### MOSS-Image workflow
+
+#### 1. Load MOSS normally
 
 Use your usual native MOSS model, CLIP, and VAE loaders. Apply Regional belongs after any ordinary model patches you want to keep and before KSampler.
 
-### 2. Add the latent and Builder
+#### 2. Add the latent and Builder
 
 Add **Nougan Moss Empty Latent Image** and **Nougan Moss Regional Builder (canvas)**.
 
-Choose an aspect ratio and megapixel area in the latent node. Dimensions snap to multiples of 16. Start at 1.0 MP and batch size 1 while testing.
+Choose an aspect ratio and megapixel area in the latent node. Dimensions snap to multiples of 16, and the FLUX.2 latent grid is **width ÷ 16 by height ÷ 16** with 128 channels. Start at 1.0 MP and batch size 1 while testing.
 
-### 3. Wire the graph
+#### 3. Wire the graph
 <img width="4960" height="1640" alt="01-basic-wiring" src="https://github.com/user-attachments/assets/14fb4df9-2725-48a0-94b0-e01cd92ebf8f" />
 
 ```text
@@ -189,7 +196,7 @@ VAE Decode.IMAGE ─────────────────────
 
 Do not connect the Builder's base conditioning directly to KSampler when using regions. Use the **combined conditioning returned by Apply Regional**.
 
-### 4. Fill in the global prompt
+#### 4. Fill in the global prompt
 
 Use the Builder fields as follows:
 
@@ -202,7 +209,7 @@ Use the Builder fields as follows:
 
 Keep subject-specific identity and actions in the regional prompts, not only in the base prompt.
 
-### 5. Draw and edit regions
+#### 5. Draw and edit regions
 
 1. Select **rect** or **lasso**.
 2. Draw on the canvas.
@@ -213,7 +220,7 @@ Keep subject-specific identity and actions in the regional prompts, not only in 
 
 For rendered lettering, switch the region to **text**, enter the exact characters in **the exact text to render…**, and describe the typography in the prompt area below it.
 
-### 6. Generate
+#### 6. Generate
 
 Leave Apply Regional at its defaults for the first run:
 
@@ -224,6 +231,41 @@ Leave Apply Regional at its defaults for the first run:
 - `region_lock_strength = 0.0`.
 
 A reasonable initial sampling recipe is 50 steps, CFG 3, Euler / sgm_uniform, and the native MOSS default shift of 5. These are starting points, not mandatory settings; existing MOSS sampling and SLG nodes remain usable.
+
+### Ideogram 4.6 Dev workflow
+
+Use your usual native Ideogram 4.6 Dev model, text encoder, and VAE loaders. The Builder detects the connected Ideogram text encoder automatically, and Apply Regional separately verifies the native 4.6 model. No model-type option needs to be set.
+
+For the latent, either use **Nougan Moss Empty Latent Image** for aspect-ratio and megapixel presets, or ComfyUI's native **Empty Flux 2 Latent** for explicit width, height, and batch size. Both produce the 128-channel latents used by this model. Connect the latent's width and height to both the Builder and **Ideogram 4 Scheduler**.
+
+Use the native CFG-free custom-sampler graph:
+
+```text
+Native Ideogram CLIP ────────────────────────────> Builder.clip
+Empty Latent.WIDTH / HEIGHT ─────────────────────> Builder.width / height
+Empty Latent.WIDTH / HEIGHT ─────────────────────> Ideogram 4 Scheduler.width / height
+
+Builder.base_conditioning ───────────────────────> Apply Regional.conditioning
+Builder.regions ─────────────────────────────────> Apply Regional.regions
+Builder.base_loras ──────────────────────────────> Apply Regional.base_loras (optional)
+Native Ideogram MODEL ───────────────────────────> Apply Regional.model
+
+Apply Regional.MODEL ────────────────────────────> Basic Guider.model
+Apply Regional.CONDITIONING ─────────────────────> Basic Guider.conditioning
+Basic Guider.GUIDER ─────────────────────────────> SamplerCustomAdvanced.guider
+Random Noise.NOISE ──────────────────────────────> SamplerCustomAdvanced.noise
+KSampler Select.SAMPLER ─────────────────────────> SamplerCustomAdvanced.sampler
+Ideogram 4 Scheduler.SIGMAS ─────────────────────> SamplerCustomAdvanced.sigmas
+Empty Latent.LATENT ─────────────────────────────> SamplerCustomAdvanced.latent_image
+
+SamplerCustomAdvanced.output ────────────────────> VAE Decode.samples
+Native Ideogram VAE ─────────────────────────────> VAE Decode.vae
+VAE Decode.IMAGE ────────────────────────────────> Save or Preview Image
+```
+
+Start with **12 steps**, **Euler**, and the native 4.6 scheduler values **mu 1.25**, **std 2.25**, and **alpha 0.25**. This path uses no CFG scale and no negative-conditioning pass. The Builder fields, canvas regions, exact-text regions, LoRAs, and Apply Regional defaults work the same way as in the MOSS workflow.
+
+To add references, place one or more native **Set Reference Latent** nodes after Apply Regional's `CONDITIONING` output and before Basic Guider. See [Native references](#native-references).
 
 ## Using the canvas builder
 
@@ -324,6 +366,8 @@ The canvas background is cosmetic. Neither `image` nor **Grab BG** turns the wor
 
 Native MOSS layout JSON and Ideogram-style captions become editable regions. Inline tags such as `<lora:character.safetensors:0.8>` become LoRA rows.
 
+The shared parser tolerates common LLM shape variations: string-valued `summary`, `style_description`, or `compositional_deconstruction` fields are normalized, dimensions such as `"1024px"` are accepted, and unusable dimensions fall back to the node's canvas size. Non-list `elements` values are ignored safely. These rules apply to both the Builder and Regions from Layout.
+
 `import_mode` controls wired `import_json` input:
 
 - **when empty:** imports once when there are no regions; subsequent manual edits win. Empty global fields may be populated from the import.
@@ -372,6 +416,8 @@ Change one thing at a time so you can tell what helped:
 - Use **Base LoRAs** for global style, lighting, or composition effects.
 - Use `base_loras_exclude_regions` when a global adapter should leave the drawn subject regions alone.
 
+Base LoRAs always apply non-spatial layers globally, so time embedding, modulation, and similar layers are not silently dropped. `unmaskable_layers` controls **region LoRAs only**. Likewise, `base_loras_exclude_regions` masks token-spatial base-LoRA effects; layers with no token axis necessarily remain global.
+
 You can still keep ordinary ComfyUI LoRA weight patches in the MODEL chain before Apply Regional.
 
 ### Supported adapter forms
@@ -379,10 +425,10 @@ You can still keep ordinary ComfyUI LoRA weight patches in the MODEL chain befor
 - PEFT/diffusers `lora_A` / `lora_B`.
 - kohya `lora_down` / `lora_up`, including alpha scaling.
 - Linear LoKr adapters.
-- Native joint `layers.*`, text-refiner `text_embedder.*`, and image-output token projections.
-- Fused `proj.qkv` and separate `proj.q/k/v` joint layouts.
+- Native joint `layers.*`, MOSS text-refiner `text_embedder.*`, and image-output token projections, including Ideogram's `final_layer.linear`.
+- MOSS `proj` and Ideogram `attention` naming, with fused `qkv` or separate `q/k/v` joint layouts.
 
-Fused-QKV adapters are split for separate-QKV checkpoints. Separate q/k/v adapters with a shared down matrix are concatenated for fused-QKV checkpoints. The detailer uses the same conversion.
+Fused-QKV adapters are split for separate-QKV checkpoints. Separate q/k/v adapters with a shared down matrix are concatenated for fused-QKV checkpoints, including native Ideogram `attention.qkv`. The detailer uses the same conversion.
 
 Inline prompt tags are also accepted:
 
@@ -390,18 +436,32 @@ Inline prompt tags are also accepted:
 myTrigger, a detailed portrait <lora:characters/my_character.safetensors:0.8>
 ```
 
-Use LoRAs trained for the loaded MOSS architecture. If the log reports that zero layers matched, check that the LoRA targets this model rather than merely having a supported filename format.
+Use LoRAs trained for the loaded model architecture. A MOSS LoRA is not an Ideogram LoRA, or vice versa. If the log reports that zero layers matched, check that the LoRA targets this model rather than merely having a supported filename format.
 
-## Native MOSS references
+## Native references
 
-Native inline reference latents and cached reference K/V tensors are treated as **global context**:
+References are treated as **global context** on both backends:
 
 - Every region may read them.
 - References are not assigned to an individual region.
-- Regional LoRA gates are zero on inline reference tokens.
-- Cached reference keys/values add key/value columns without adding target query rows.
+- Regional LoRA gates are zero on reference tokens.
+- Base LoRAs can cover reference tokens.
 
-Existing MOSS context-attention bias is preserved and combined with the regional mask.
+### MOSS references
+
+MOSS supports inline reference latents and cached reference K/V tensors. Cached reference keys/values add key/value columns without adding target query rows. Existing MOSS context-attention bias is preserved and combined with the regional mask.
+
+### Ideogram 4.6 references
+
+Add native **Set Reference Latent** nodes after Apply Regional and before the guider:
+
+```text
+Apply Regional.CONDITIONING ─> Set Reference Latent.conditioning
+VAE Encode.LATENT ───────────> Set Reference Latent.latent
+Set Reference Latent.CONDITIONING ─> another Set Reference Latent, or Basic Guider.conditioning
+```
+
+Chain multiple nodes in the desired reference order. Native 4.6 packs each 2×2 group of latent cells into one reference token, including correct handling of odd-sized reference grids. The regional backend mirrors the native model's removal of the three-token assistant suffix when references are present. References participate in both the query and key/value sides of attention, but remain global rather than becoming regional LoRA targets.
 
 ## Optional regional detailer
 
@@ -415,14 +475,14 @@ KSampler.LATENT ─────────────────────�
 VAE Decode.IMAGE ───────────────────────────────> Regional Detailer.image
 Builder.regions ────────────────────────────────> Regional Detailer.regions
 Builder.base_conditioning ──────────────────────> Regional Detailer.base_conditioning (optional)
-Normal negative conditioning ───────────────────> Regional Detailer.negative (optional)
+Normal negative conditioning ───────────────────> Regional Detailer.negative (MOSS; optional)
 Detector MASK or Impact Pack SEGS ──────────────> Regional Detailer.detection_masks / segs
-Native BASE MOSS MODEL ─────────────────────────> Regional Detailer.model
-Native FLUX.2 VAE ──────────────────────────────> Regional Detailer.vae
+Native BASE MOSS or Ideogram 4.6 MODEL ─────────> Regional Detailer.model
+Matching native VAE ────────────────────────────> Regional Detailer.vae
 Regional Detailer.image ────────────────────────> Save or Preview Image
 ```
 
-Use the **base MODEL**, not Apply Regional's patched output. The detailer applies each region's LoRAs plainly to a clone while resampling that individual crop.
+Use the **base MODEL**, not Apply Regional's patched output. The detailer applies each region's LoRAs plainly to a clone while resampling that individual crop. Region-specific conditioning metadata, including native Ideogram attention masks, is preserved. If `base_conditioning` carries native references, they remain available as global crop context.
 
 ### Detection mode versus box mode
 
@@ -433,8 +493,16 @@ If a detector input is connected but produces no usable masks, the node returns 
 
 ### Detailer starting settings
 
+For **MOSS**, start with:
+
 - `steps = 8`
 - `cfg = 3.0`
+- your usual MOSS sampler and scheduler
+
+For **Ideogram 4.6**, start with `steps = 12` and Euler. The node automatically uses CFG-free sampling and the native resolution-aware 4.6 schedule (`mu = 1.25`, `std = 2.25`, `alpha = 0.25`). The visible `cfg`, `scheduler`, and `negative` settings are not used for 4.6; `steps`, `sampler_name`, and `denoise` still apply. Partial denoise uses the final portion of the native schedule, matching KSampler's image-to-image convention.
+
+For either backend:
+
 - `denoise = 0.12–0.18` for conservative cleanup
 - `crop_padding = 0.25`
 - `detail_size = 1024`
@@ -449,7 +517,11 @@ In `auto`, small regions are detailed normally, sufficiently large character/ful
 ## Native layout JSON
 <img width="2380" height="1360" alt="05-layout-json" src="https://github.com/user-attachments/assets/85abe490-84b7-45a9-8903-f1d37b5cf274" />
 
-You normally do not need to write JSON yourself. With `layout_in_base = full JSON`, the Builder generates it from the canvas. A simplified example for a 1024×1024 image is:
+You normally do not need to write JSON yourself. With `layout_in_base = full JSON`, the Builder generates the schema from the canvas and selects it automatically from the connected text encoder.
+
+### MOSS schema
+
+A simplified MOSS example for a 1024×1024 image is:
 
 ```json
 {
@@ -482,9 +554,41 @@ Coordinates are absolute pixels relative to the image center. Box order is:
 
 For a 1024×1024 canvas, the upper-left pixel coordinate is `(-512, -512)` in centered space. The Builder handles floor/ceiling conversion and center shifting automatically.
 
+### Ideogram 4.6 schema
+
+The same kind of canvas produces native Ideogram JSON instead:
+
+```json
+{
+  "high_level_description": "A knight on the left and a wizard on the right in a courtyard.",
+  "style_description": {
+    "aesthetics": "Cinematic fantasy",
+    "lighting": "Soft volumetric light"
+  },
+  "compositional_deconstruction": {
+    "background": "Ancient stone arches and mist",
+    "elements": [
+      {
+        "type": "obj",
+        "desc": "An armored knight holding a sword",
+        "bbox": [0, 0, 500, 500]
+      },
+      {
+        "type": "text",
+        "text": "THE DUEL",
+        "desc": "Carved capital letters on a stone sign",
+        "bbox": [625, 250, 750, 750]
+      }
+    ]
+  }
+}
+```
+
+Ideogram boxes are normalized to **0–1000**, use a **top-left origin**, and retain `[y_min, x_min, y_max, x_max]` order. Object regions use `type: obj`; exact-text regions use `type: text` and preserve the entered characters in `text`. The Builder converts canvas coordinates automatically.
+
 The three `layout_in_base` modes are:
 
-- **full JSON:** recommended default; emits native MOSS layout guidance.
+- **full JSON:** recommended default; emits the connected model's native MOSS or Ideogram layout guidance.
 - **position hints:** adds natural-language placement clauses instead.
 - **off:** keeps placed region subjects out of the base text; attention routing still operates.
 
@@ -523,13 +627,13 @@ Check that the selected region has a prompt. Empty regions are skipped and repor
 
 - Confirm that Apply Regional's `CONDITIONING`, not the Builder's base conditioning alone, goes to KSampler positive.
 - Confirm that the Builder's `regions` output goes to Apply Regional.
-- Confirm that the model is native MOSS-Image.
+- Confirm that the model is native MOSS-Image or native Ideogram 4.6 Dev with reference-latent modules.
 - Hard-refresh the browser after installation or updates.
 - Check the ComfyUI log for skipped regions or model-compatibility errors.
 
-### I get an error requiring native MOSS-Image
+### I get a native-model compatibility error
 
-The loaded MODEL does not expose ComfyUI's native `MOSSImage` implementation. Use the native MOSS loader path. The legacy OpenMOSS HF-directory plugin is not compatible with this attention wrapper.
+The loaded MODEL must expose either ComfyUI's native `MOSSImage` implementation or its native `Ideogram4Transformer2DModel` with 4.6 reference modules. Use the corresponding native loader path. The legacy OpenMOSS HF-directory plugin is not compatible with this attention wrapper, and older Ideogram 4 checkpoints are intentionally rejected.
 
 ### Two subjects share the same identity or LoRA
 
@@ -552,7 +656,7 @@ Use `refine boxes` rather than `free (ignore boxes)`, raise the threshold for a 
 
 ### A LoRA appears to do nothing
 
-- Verify that the LoRA was trained for the loaded MOSS architecture.
+- Verify that the LoRA was trained for the loaded MOSS or Ideogram architecture.
 - Include its trigger words in the appropriate prompt.
 - Check its strength and the ComfyUI log for unmatched or skipped layers.
 - Remember that `unmaskable_layers = skip` intentionally drops region-LoRA layers that cannot be spatially masked.
@@ -580,7 +684,9 @@ Start at 1 MP, batch size 1, and fewer/shorter regional prompts. Single-pass reg
 
 Regional prompting changes information routing; it is not an absolute guarantee that every generated subject will remain inside its drawn boundary. Base layout guidance, adaptive masks, optional image-attention restriction, and Region Lock provide progressively stronger control.
 
-The package has passed its CPU/integration regression suite, including tests against ComfyUI's real native MOSS module and an end-to-end call through Apply Regional. Full-resolution GPU image generation and visual-quality behavior must still be validated in your own MOSS installation and with your own checkpoints and LoRAs.
+The package has CPU/integration coverage against ComfyUI's real native MOSS and Ideogram 4.6 modules, including end-to-end calls through Apply Regional, reference routing, regional LoRA gating, adaptive attention capture, and model restoration. The detailer tests cover both the existing MOSS KSampler path and automatic native Ideogram CFG-free scheduling.
+
+Full-resolution GPU image generation and visual-quality behavior have **not** been performed here. Validate those in your own installation with your checkpoints, references, and LoRAs. Regional routing is strong control, not an absolute mathematical guarantee of isolation: the global base prompt and any globally applied unmaskable LoRA layers remain intentional cross-region pathways.
 
 ## Tests
 
@@ -588,6 +694,7 @@ From the package folder, with a current ComfyUI checkout:
 
 ```bash
 COMFYUI_PATH=/path/to/ComfyUI python test_nodes.py
+COMFYUI_PATH=/path/to/ComfyUI python test_ideogram46.py
 python test_builder.py
 python test_bridge.py
 python test_latent.py
@@ -597,10 +704,12 @@ COMFYUI_PATH=/path/to/ComfyUI python test_caption_payload.py
 node test_builder_prompt_sync.mjs
 ```
 
-`test_nodes.py` runs 14 checks against ComfyUI's real native MOSS module on CPU, including an end-to-end call through the public Apply Regional node. Coverage includes regional isolation, local LoRA gating, mixed conditional/unconditional batches, adaptive capture, both QKV layouts, text refiners, inline and cached references, attention-bias composition, and clean model restoration. The frontend test also covers native MOSS layout paste/import.
+`test_nodes.py` runs 15 checks against ComfyUI's real native MOSS module on CPU, including an end-to-end call through the public Apply Regional node. Coverage includes regional isolation, local LoRA gating, global handling of non-spatial base-LoRA layers, mixed conditional/unconditional batches, adaptive capture, both QKV layouts, text refiners, inline and cached references, attention-bias composition, and clean model restoration.
+
+`test_ideogram46.py` runs 8 checks against the real native Ideogram module, covering text-first routing, odd-sized reference packing, assistant-suffix trimming, native padding-mask composition, fused `attention.qkv` and image-output LoRA gates, adaptive 4D attention capture, public Apply Regional execution, and rejection of older checkpoints. `test_builder.py` contains 16 checks, including automatic native Ideogram JSON generation. `test_bridge.py` contains 14 checks, including loosely typed JSON normalization shared by both importer nodes. `test_detailer_auto.py` covers detail-target selection plus both backends' sampling paths. The frontend test also covers native MOSS layout paste/import.
 
 ## Credits and license
 
 MIT. Original implementation: [januspluto/ComfyUI-Krea2-Regional](https://github.com/januspluto/ComfyUI-Krea2-Regional). MOSS-Image architecture and model: [OpenMOSS/MOSS-Image](https://github.com/OpenMOSS/MOSS-Image).
 
-Nougan Moss Regional is not affiliated with OpenMOSS or Krea.
+Nougan Moss Regional is not affiliated with OpenMOSS, Ideogram, or Krea.
